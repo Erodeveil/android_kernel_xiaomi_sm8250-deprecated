@@ -1,0 +1,275 @@
+name: Build kernel (BakaSU + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Defconfig (arch/arm64/configs/...)"
+        type: string
+        default: vendor/kona-perf_defconfig
+      bakasu_ref:
+        description: "BakaSU branch / tag / commit (main = latest)"
+        type: string
+        default: main
+      toolchain:
+        description: "Clang toolchain"
+        type: choice
+        default: aosp-clang-r416183b
+        options:
+          - aosp-clang-r416183b   # the toolchain this tree's build.config expects
+          - ubuntu-clang-12
+          - ubuntu-clang-18
+      lto:
+        description: "LTO / CFI handling"
+        type: choice
+        default: none
+        options:
+          - none          # LTO off, CFI off  (fastest, fewest surprises)
+          - thin          # ThinLTO on, CFI off
+          - defconfig     # keep whatever the defconfig says (ThinLTO + CFI)
+      localversion:
+        description: "Override CONFIG_LOCALVERSION (empty = keep defconfig value)"
+        type: string
+        default: ""
+      extra_config:
+        description: "Extra Kconfig, space separated, e.g. CONFIG_FOO=y CONFIG_BAR=n (plain symbols only; use CONFIG_HZ_300=y, not CONFIG_HZ=300)"
+        type: string
+        default: ""
+      pack_dtb:
+        description: "Also put concatenated kona*.dtb into the AnyKernel3 zip (only if your boot.img needs it)"
+        type: boolean
+        default: false
+      release:
+        description: "Publish a GitHub Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KBUILD_BUILD_USER: github
+  KBUILD_BUILD_HOST: actions
+  TZ: UTC
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      DEFCONFIG: ${{ inputs.defconfig }}
+      BAKASU_REF: ${{ inputs.bakasu_ref }}
+      TOOLCHAIN: ${{ inputs.toolchain }}
+      LTO_MODE: ${{ inputs.lto }}
+      LOCALVERSION_OVERRIDE: ${{ inputs.localversion }}
+      EXTRA_CONFIG: ${{ inputs.extra_config }}
+      PACK_DTB: ${{ inputs.pack_dtb }}
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio xz-utils lz4 zip unzip \
+            curl git ccache python3 make gcc g++ \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          # AOSP clang r416183b links against libtinfo.so.5 on some hosts
+          sudo apt-get install -y --no-install-recommends libtinfo5 || true
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: kona-${{ inputs.toolchain }}-${{ inputs.lto }}
+          max-size: 2G
+
+      - name: Install Clang toolchain
+        run: |
+          set -euo pipefail
+          CLANG_BIN=""
+          if [ "$TOOLCHAIN" = "aosp-clang-r416183b" ]; then
+            mkdir -p "$HOME/clang-aosp" && cd "$HOME/clang-aosp"
+            for url in \
+              "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/bd96dfe349c962681f0e5388af874c771ef96670/clang-r416183b.tar.gz" \
+              "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r416183b.tar.gz"
+            do
+              if curl -fL --retry 3 --retry-delay 5 -o clang.tgz "$url" && tar -xzf clang.tgz && [ -x bin/clang ]; then
+                CLANG_BIN="$HOME/clang-aosp/bin"; break
+              fi
+              rm -rf "$HOME/clang-aosp"/* ; echo "toolchain download failed from $url"
+            done
+            if [ -z "$CLANG_BIN" ]; then
+              echo "::warning::AOSP clang download failed, falling back to Ubuntu clang-12"
+              TOOLCHAIN="ubuntu-clang-12"
+            fi
+          fi
+          if [ -z "$CLANG_BIN" ]; then
+            V="${TOOLCHAIN#ubuntu-clang-}"
+            sudo apt-get install -y --no-install-recommends "clang-$V" "lld-$V" "llvm-$V"
+            CLANG_BIN="/usr/lib/llvm-$V/bin"
+          fi
+          echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
+          "$CLANG_BIN/clang" --version | head -n1
+
+      - name: Integrate BakaSU + SUSFS
+        run: |
+          set -euo pipefail
+          export BAKASU_REF="${BAKASU_REF:-main}"
+          bash ci/scripts/integrate-bakasu-susfs.sh
+          echo "BAKASU_SHA=$(git -C KernelSU rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "BAKASU_DESC=$(git -C KernelSU describe --tags --always 2>/dev/null || git -C KernelSU rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          export PATH="$CLANG_BIN:$PATH"
+          DEFCONFIG="${DEFCONFIG:-vendor/kona-perf_defconfig}"
+          LTO_MODE="${LTO_MODE:-none}"
+
+          cat > /tmp/make-args.sh <<'EOF'
+          MAKE_ARGS=(
+            O=out ARCH=arm64
+            CC="ccache clang" HOSTCC=gcc HOSTCXX=g++
+            LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump STRIP=llvm-strip
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            KCFLAGS=-Wno-error
+          )
+          EOF
+          # shellcheck disable=SC1091
+          source /tmp/make-args.sh
+
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+
+          C=out/.config
+          S="scripts/config --file $C"
+
+          # BakaSU + SUSFS inline-hook mode (hook method is a Kconfig choice)
+          $S -e KSU -e KSU_SUSFS -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK
+
+          case "$LTO_MODE" in
+            none) $S -d LTO_CLANG -d THINLTO -d CFI_CLANG -d CFI_PERMISSIVE -e LTO_NONE ;;
+            thin) $S -e LTO_CLANG -e THINLTO -d CFI_CLANG -d CFI_PERMISSIVE ;;
+            defconfig) : ;;
+          esac
+
+          if [ -n "${LOCALVERSION_OVERRIDE:-}" ]; then
+            $S --set-str LOCALVERSION "$LOCALVERSION_OVERRIDE"
+          fi
+
+          for kv in ${EXTRA_CONFIG:-}; do
+            k="${kv%%=*}"; v="${kv#*=}"; k="${k#CONFIG_}"
+            case "$v" in
+              y) $S -e "$k" ;;
+              n) $S -d "$k" ;;
+              m) $S -m "$k" ;;
+              ''|*[!0-9]*) $S --set-str "$k" "$v" ;;
+              *) $S --set-val "$k" "$v" ;;
+            esac
+          done
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          # Fail early if the config did not end up the way we need
+          grep -q '^CONFIG_KSU=y' $C        || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
+          grep -q '^CONFIG_KSU_SUSFS=y' $C  || { echo "::error::CONFIG_KSU_SUSFS not enabled"; exit 1; }
+          if grep -q '^CONFIG_KSU_TRACEPOINT_HOOK=y' $C; then echo "::error::tracepoint hook selected (GKI2 only)"; exit 1; fi
+          grep -E '^(# )?CONFIG_(KSU|LTO|CFI|LOCALVERSION)' $C | head -40
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          export PATH="$CLANG_BIN:$PATH"
+          # shellcheck disable=SC1091
+          source /tmp/make-args.sh
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" Image Image.gz dtbs 2>&1 | tee build.log
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
+          ccache -s || true
+
+      - name: Package (AnyKernel3 + raw images)
+        run: |
+          set -euo pipefail
+          DATE="$(date -u +%Y%m%d)"
+          KVER="$(cat out/include/config/kernel.release)"
+          NAME="sm8250-${KVER}-BakaSU-${BAKASU_SHA}-susfs-${DATE}"
+          echo "PKG_NAME=$NAME" >> "$GITHUB_ENV"
+
+          mkdir -p dist/dtbs
+          cp out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz dist/
+          cp out/arch/arm64/boot/dts/vendor/qcom/*.dtb dist/dtbs/ 2>/dev/null || true
+          cp out/arch/arm64/boot/dts/vendor/qcom/*.dtbo dist/dtbs/ 2>/dev/null || true
+          cp out/.config dist/config.txt
+
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/.github ak3/ramdisk/* ak3/patch/* ak3/modules/*
+          cat > ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3 - kernel-only flash, ramdisk untouched
+          properties() { '
+          kernel.string=__KSTRING__
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
+          sed -i "s|__KSTRING__|Linux ${KVER} + BakaSU ${BAKASU_DESC} + SUSFS v2.3.0|" ak3/anykernel.sh
+
+          cp out/arch/arm64/boot/Image ak3/Image
+          if [ "${PACK_DTB}" = "true" ]; then
+            cat out/arch/arm64/boot/dts/vendor/qcom/kona*.dtb > ak3/dtb
+          fi
+          ( cd ak3 && zip -r9q "../dist/${NAME}-AnyKernel3.zip" . -x '*.git*' )
+          ls -lh dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKG_NAME }}
+          path: |
+            dist/*.zip
+            dist/Image
+            dist/Image.gz
+            dist/config.txt
+            dist/dtbs/
+            build.log
+          if-no-files-found: error
+
+      - name: Publish release
+        if: ${{ inputs.release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.PKG_NAME }}
+          name: ${{ env.PKG_NAME }}
+          body: |
+            Linux 4.19 (sm8250 / kona) + BakaSU `${{ env.BAKASU_DESC }}` (${{ env.BAKASU_SHA }}) + SUSFS v2.3.0 (inline hooks)
+            Defconfig: `${{ inputs.defconfig }}` · LTO: `${{ inputs.lto }}` · Toolchain: `${{ inputs.toolchain }}`
+            Back up your boot image before flashing.
+          files: |
+            dist/*.zip
+            dist/Image
+            dist/Image.gz
