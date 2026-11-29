@@ -3,46 +3,50 @@ name: Build kernel (BakaSU + SUSFS)
 on:
   workflow_dispatch:
     inputs:
-      defconfig:
-        description: "Defconfig (arch/arm64/configs/...)"
-        type: string
-        default: vendor/kona-perf_defconfig
+      device:
+        description: "Device (all = every device in ci/devices.json: many jobs!)"
+        type: choice
+        default: alioth
+        options: [alioth, apollo, cas, cmi, lmi, thyme, umi, munch, all]
+      flavor:
+        description: "ROM flavor the kernel is built for (both = two jobs per device)"
+        type: choice
+        default: aosp
+        options: [aosp, hyperos, both]
       bakasu_ref:
         description: "BakaSU branch / tag / commit (main = latest)"
         type: string
         default: main
       toolchain:
-        description: "Clang toolchain"
+        description: "Clang toolchain (aosp-clang-r416183b = what this tree's build.config expects)"
         type: choice
         default: aosp-clang-r416183b
-        options:
-          - aosp-clang-r416183b   # the toolchain this tree's build.config expects
-          - ubuntu-clang-12
-          - ubuntu-clang-18
+        options: [aosp-clang-r416183b, ubuntu-clang-12, ubuntu-clang-18]
       lto:
-        description: "LTO / CFI handling"
+        description: "none = LTO+CFI off (recommended first build) | thin = ThinLTO, CFI off | defconfig = keep ThinLTO+CFI"
         type: choice
         default: none
-        options:
-          - none          # LTO off, CFI off  (fastest, fewest surprises)
-          - thin          # ThinLTO on, CFI off
-          - defconfig     # keep whatever the defconfig says (ThinLTO + CFI)
-      localversion:
-        description: "Override CONFIG_LOCALVERSION (empty = keep defconfig value)"
-        type: string
-        default: ""
-      extra_config:
-        description: "Extra Kconfig, space separated, e.g. CONFIG_FOO=y CONFIG_BAR=n (plain symbols only; use CONFIG_HZ_300=y, not CONFIG_HZ=300)"
-        type: string
-        default: ""
+        options: [none, thin, defconfig]
+      devicecheck:
+        description: "AnyKernel3 refuses to flash on a different device codename"
+        type: boolean
+        default: true
       pack_dtb:
-        description: "Also put concatenated kona*.dtb into the AnyKernel3 zip (only if your boot.img needs it)"
+        description: "Put concatenated kona*.dtb into the zip (only if your boot.img needs it)"
         type: boolean
         default: false
       release:
         description: "Publish a GitHub Release"
         type: boolean
         default: false
+      localversion:
+        description: "Advanced: override CONFIG_LOCALVERSION (empty = keep)"
+        type: string
+        default: ""
+      extra_config:
+        description: "Advanced: extra Kconfig, e.g. CONFIG_FOO=y CONFIG_BAR=n (plain symbols; use CONFIG_HZ_300=y, not CONFIG_HZ=300)"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -57,22 +61,59 @@ env:
   TZ: UTC
 
 jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci
+      - id: m
+        env:
+          DEVICE: ${{ inputs.device }}
+          FLAVOR: ${{ inputs.flavor }}
+        run: bash ci/scripts/make-matrix.sh
+
   build:
+    needs: prepare
+    name: build (${{ matrix.device }}-${{ matrix.flavor }})
     runs-on: ubuntu-22.04
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
-      DEFCONFIG: ${{ inputs.defconfig }}
+      DEVICE: ${{ matrix.device }}
+      FLAVOR: ${{ matrix.flavor }}
+      DEVICE_NAMES: ${{ matrix.names }}
+      DTS_HINT: ${{ matrix.dts_hint }}
+      DEFCONFIG: ${{ matrix.defconfig }}
+      FRAGMENTS: ${{ matrix.fragments }}
+      LOCALVERSION_OVERRIDE: ${{ inputs.localversion || matrix.localversion }}
+      EXTRA_CONFIG: ${{ matrix.extra_config }} ${{ inputs.extra_config }}
       BAKASU_REF: ${{ inputs.bakasu_ref }}
       TOOLCHAIN: ${{ inputs.toolchain }}
       LTO_MODE: ${{ inputs.lto }}
-      LOCALVERSION_OVERRIDE: ${{ inputs.localversion }}
-      EXTRA_CONFIG: ${{ inputs.extra_config }}
+      DEVICECHECK: ${{ inputs.devicecheck }}
       PACK_DTB: ${{ inputs.pack_dtb }}
+      CI_DIR: ${{ github.workspace }}/.ci-tooling/ci
     steps:
-      - name: Checkout kernel source
+      - name: Checkout kernel source (flavor ref if configured)
         uses: actions/checkout@v4
         with:
+          ref: ${{ matrix.ref || github.sha }}
           fetch-depth: 1
+
+      - name: Checkout CI tooling (always from the workflow's own commit)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .ci-tooling
+          sparse-checkout: ci
+
+      - name: Pre-flight check for ${{ matrix.device }}/${{ matrix.flavor }}
+        run: bash "$CI_DIR/scripts/check-target.sh"
 
       - name: Install build dependencies
         run: |
@@ -87,7 +128,7 @@ jobs:
       - name: Set up ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: kona-${{ inputs.toolchain }}-${{ inputs.lto }}
+          key: kona-${{ inputs.toolchain }}-${{ inputs.lto }}-${{ matrix.device }}-${{ matrix.flavor }}
           max-size: 2G
 
       - name: Install Clang toolchain
@@ -122,7 +163,7 @@ jobs:
         run: |
           set -euo pipefail
           export BAKASU_REF="${BAKASU_REF:-main}"
-          bash ci/scripts/integrate-bakasu-susfs.sh
+          bash "$CI_DIR/scripts/integrate-bakasu-susfs.sh"
           echo "BAKASU_SHA=$(git -C KernelSU rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "BAKASU_DESC=$(git -C KernelSU describe --tags --always 2>/dev/null || git -C KernelSU rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
@@ -130,8 +171,6 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$CLANG_BIN:$PATH"
-          DEFCONFIG="${DEFCONFIG:-vendor/kona-perf_defconfig}"
-          LTO_MODE="${LTO_MODE:-none}"
 
           cat > /tmp/make-args.sh <<'EOF'
           MAKE_ARGS=(
@@ -152,6 +191,13 @@ jobs:
 
           C=out/.config
           S="scripts/config --file $C"
+
+          # device / flavor config fragments (paths relative to arch/arm64/configs)
+          if [ -n "${FRAGMENTS:-}" ]; then
+            frags=()
+            for f in $FRAGMENTS; do frags+=("arch/arm64/configs/$f"); done
+            scripts/kconfig/merge_config.sh -m -O out "$C" "${frags[@]}"
+          fi
 
           # BakaSU + SUSFS inline-hook mode (hook method is a Kconfig choice)
           $S -e KSU -e KSU_SUSFS -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK
@@ -200,7 +246,7 @@ jobs:
           set -euo pipefail
           DATE="$(date -u +%Y%m%d)"
           KVER="$(cat out/include/config/kernel.release)"
-          NAME="sm8250-${KVER}-BakaSU-${BAKASU_SHA}-susfs-${DATE}"
+          NAME="${DEVICE}-${FLAVOR}-${KVER}-BakaSU-${BAKASU_SHA}-susfs-${DATE}"
           echo "PKG_NAME=$NAME" >> "$GITHUB_ENV"
 
           mkdir -p dist/dtbs
@@ -221,6 +267,10 @@ jobs:
           do.cleanup=1
           do.cleanuponabort=0
           device.name1=
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
           supported.versions=
           supported.patchlevels=
           supported.vendorpatchlevels=
@@ -237,7 +287,17 @@ jobs:
           split_boot;
           flash_boot;
           EOF
-          sed -i "s|__KSTRING__|Linux ${KVER} + BakaSU ${BAKASU_DESC} + SUSFS v2.3.0|" ak3/anykernel.sh
+          sed -i "s|__KSTRING__|${DEVICE}/${FLAVOR}: Linux ${KVER} + BakaSU ${BAKASU_DESC} + SUSFS v2.3.0|" ak3/anykernel.sh
+
+          if [ "${DEVICECHECK}" = "true" ]; then
+            sed -i 's/^do.devicecheck=0/do.devicecheck=1/' ak3/anykernel.sh
+            i=1
+            for n in $DEVICE_NAMES; do
+              [ "$i" -le 5 ] || break
+              sed -i "s/^device.name${i}=.*/device.name${i}=${n}/" ak3/anykernel.sh
+              i=$((i+1))
+            done
+          fi
 
           cp out/arch/arm64/boot/Image ak3/Image
           if [ "${PACK_DTB}" = "true" ]; then
@@ -245,6 +305,13 @@ jobs:
           fi
           ( cd ak3 && zip -r9q "../dist/${NAME}-AnyKernel3.zip" . -x '*.git*' )
           ls -lh dist
+
+          {
+            echo "### ${DEVICE} / ${FLAVOR}"
+            echo "- Linux ${KVER}, BakaSU \`${BAKASU_DESC}\` (${BAKASU_SHA}), SUSFS v2.3.0"
+            echo "- defconfig: \`${DEFCONFIG}\` ${FRAGMENTS:+(+ ${FRAGMENTS})}, LTO mode: \`${LTO_MODE}\`"
+            echo "- zip: \`${NAME}-AnyKernel3.zip\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -266,8 +333,8 @@ jobs:
           tag_name: ${{ env.PKG_NAME }}
           name: ${{ env.PKG_NAME }}
           body: |
-            Linux 4.19 (sm8250 / kona) + BakaSU `${{ env.BAKASU_DESC }}` (${{ env.BAKASU_SHA }}) + SUSFS v2.3.0 (inline hooks)
-            Defconfig: `${{ inputs.defconfig }}` · LTO: `${{ inputs.lto }}` · Toolchain: `${{ inputs.toolchain }}`
+            ${{ matrix.device }} / ${{ matrix.flavor }}: Linux 4.19 (sm8250) + BakaSU `${{ env.BAKASU_DESC }}` (${{ env.BAKASU_SHA }}) + SUSFS v2.3.0 (inline hooks)
+            defconfig `${{ env.DEFCONFIG }}` · LTO `${{ inputs.lto }}` · toolchain `${{ inputs.toolchain }}`
             Back up your boot image before flashing.
           files: |
             dist/*.zip
