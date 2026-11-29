@@ -1,0 +1,20 @@
+{
+  "_comment": "One entry per device. 'defaults' apply to every device/flavor; devices.<name>.flavors.<aosp|hyperos> override them. ref = git branch/tag of the kernel source for that flavor (empty = the ref the workflow was started on). fragments = paths relative to arch/arm64/configs, merged on top of the defconfig. dts_hint = glob used to warn when the tree has no source for that device.",
+  "defaults": {
+    "ref": "",
+    "defconfig": "vendor/kona-perf_defconfig",
+    "fragments": [],
+    "extra_config": "",
+    "localversion": ""
+  },
+  "devices": {
+    "alioth": { "name": "Redmi K40 / POCO F3 / Mi 11X", "aliases": ["aliothin"], "dts_hint": "*alioth*", "flavors": { "aosp": {}, "hyperos": {} } },
+    "apollo": { "name": "Mi 10T / Mi 10T Pro / Redmi K30S Ultra", "dts_hint": "*apollo*", "flavors": { "aosp": {}, "hyperos": {} } },
+    "cas":    { "name": "Mi 10 Ultra", "dts_hint": "*cas-*", "flavors": { "aosp": {}, "hyperos": {} } },
+    "cmi":    { "name": "Mi 10 Pro", "dts_hint": "*cmi*", "flavors": { "aosp": {}, "hyperos": {} } },
+    "lmi":    { "name": "Redmi K30 Pro / POCO F2 Pro", "dts_hint": "*lmi*", "flavors": { "aosp": {}, "hyperos": {} } },
+    "thyme":  { "name": "Mi 10S", "dts_hint": "*thyme*", "flavors": { "aosp": {}, "hyperos": {} } },
+    "umi":    { "name": "Mi 10", "dts_hint": "*umi*", "flavors": { "aosp": {}, "hyperos": {} } },
+    "munch":  { "name": "POCO F4 / Redmi K40S", "dts_hint": "*munch*", "flavors": { "aosp": {}, "hyperos": {} } }
+  }
+}
