@@ -9,7 +9,7 @@
 set -euo pipefail
 
 KERNEL_ROOT="$(pwd)"
-CI_DIR="$KERNEL_ROOT/ci"
+CI_DIR="${CI_DIR:-$KERNEL_ROOT/ci}"
 BAKASU_REF="${BAKASU_REF:-main}"
 
 [ -f "$KERNEL_ROOT/Makefile" ] || { echo "run from kernel root"; exit 1; }
